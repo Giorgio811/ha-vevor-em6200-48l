@@ -6,6 +6,7 @@ import asyncio
 import logging
 import socket
 import struct
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -44,15 +45,28 @@ def _build_query(sequence: int) -> bytes:
 
 
 def _parse_response(frame: bytes) -> dict[str, Any] | None:
-    if len(frame) < 11:
+    if len(frame) < 13:
         return None
+    # Deve essere una risposta Modbus passthrough Eybond (\x01\x04)
+    if frame[6:8] != b"\x01\x04":
+        return None
+
     modbus = frame[8:]
-    if len(modbus) < 3:
+    if len(modbus) < 5 or modbus[0] != 1 or modbus[1] != 3:
         return None
+
     byte_count = modbus[2]
-    payload = modbus[3 : 3 + byte_count]
-    if byte_count < 60 or len(payload) < 60:
+    if byte_count < 60 or len(modbus) < 3 + byte_count + 2:
         return None
+
+    # Verifica integrità tramite CRC Modbus
+    expected_crc = _crc(modbus[: 3 + byte_count])
+    actual_crc = modbus[3 + byte_count : 5 + byte_count]
+    if expected_crc != actual_crc:
+        _LOGGER.debug("Invalid Modbus CRC from inverter, discarding frame")
+        return None
+
+    payload = modbus[3 : 3 + byte_count]
     regs = [struct.unpack(">h", payload[i : i + 2])[0] for i in range(0, len(payload) - 1, 2)]
     if len(regs) < 27:
         return None
@@ -93,7 +107,7 @@ class VevorCoordinator:
         self.client_task: asyncio.Task | None = None
         self.broadcast_task: asyncio.Task | None = None
         self.sequence = 0x0550
-        self.poll_interval = entry.options.get("poll_interval", DEFAULT_POLL_INTERVAL)
+        self.poll_interval = float(entry.options.get("poll_interval", DEFAULT_POLL_INTERVAL))
         self.local_ip = self._get_local_ip()
 
     @staticmethod
@@ -138,10 +152,11 @@ class VevorCoordinator:
     async def _broadcast_loop(self) -> None:
         command = f"set>server={self.local_ip}:{TCP_PORT};".encode("ascii")
         while True:
-            try:
-                await asyncio.to_thread(self._send_broadcast, command)
-            except OSError:
-                _LOGGER.debug("Unable to send inverter dongle discovery broadcast", exc_info=True)
+            if self.client_task is None:
+                try:
+                    await asyncio.to_thread(self._send_broadcast, command)
+                except OSError:
+                    _LOGGER.debug("Unable to send inverter dongle discovery broadcast", exc_info=True)
             await asyncio.sleep(10)
 
     @staticmethod
@@ -151,29 +166,71 @@ class VevorCoordinator:
             sock.sendto(command, ("<broadcast>", UDP_PORT))
             sock.sendto(command, ("255.255.255.255", UDP_PORT))
 
+    async def _read_frame(self, reader: asyncio.StreamReader, timeout: float = 3.0) -> bytes:
+        header = await asyncio.wait_for(reader.readexactly(6), timeout=timeout)
+        frame_length = struct.unpack(">H", header[4:6])[0]
+        if frame_length == 0 or frame_length > 512:
+            raise ValueError(f"Invalid Eybond frame length: {frame_length}")
+        # Se header è stato letto ma il corpo si blocca, forza riconnessione per non disallineare lo stream
+        try:
+            body = await asyncio.wait_for(reader.readexactly(frame_length), timeout=timeout)
+        except asyncio.TimeoutError as err:
+            raise ConnectionError("Incomplete frame received from inverter dongle") from err
+        return header + body
+
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         peer = writer.get_extra_info("peername")
         _LOGGER.info("Inverter dongle connected from %s", peer)
+        if self.client_task and not self.client_task.done():
+            self.client_task.cancel()
         current = asyncio.current_task()
         self.client_task = current
+        missed_polls = 0
+
         try:
             while True:
+                loop_start = time.monotonic()
+
+                # Scarta eventuali vecchi pacchetti/heartbeat rimasti nel buffer prima di inviare la query
+                while True:
+                    try:
+                        stale = await asyncio.wait_for(reader.read(1024), timeout=0.01)
+                        if not stale:
+                            raise ConnectionError("Inverter dongle closed connection")
+                    except asyncio.TimeoutError:
+                        break
+
                 self.sequence = (self.sequence + 1) & 0xFFFF
                 writer.write(_build_query(self.sequence))
                 await writer.drain()
+
                 try:
-                    header = await asyncio.wait_for(reader.readexactly(8), timeout=5)
-                    frame_length = struct.unpack(">H", header[4:6])[0]
-                    body = await asyncio.wait_for(reader.readexactly(frame_length), timeout=5)
-                    values = _parse_response(header + body)
-                    if values is not None:
-                        self.data = values
-                        self._notify()
+                    deadline = time.monotonic() + 3.0
+                    while True:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise asyncio.TimeoutError
+                        frame = await self._read_frame(reader, timeout=remaining)
+                        values = _parse_response(frame)
+                        if values is not None:
+                            self.data = values
+                            self._notify()
+                            missed_polls = 0
+                            break
+                        # Se era un heartbeat/pacchetto corto valido Eybond, continua a leggere la risposta vera
                 except asyncio.TimeoutError:
-                    _LOGGER.debug("Timed out waiting for inverter response")
-                await asyncio.sleep(self.poll_interval)
-        except (asyncio.IncompleteReadError, ConnectionError, OSError):
-            _LOGGER.info("Inverter dongle disconnected")
+                    missed_polls += 1
+                    _LOGGER.debug("Timed out waiting for inverter response (%s)", missed_polls)
+                    if missed_polls >= 5:
+                        _LOGGER.warning("Inverter dongle unresponsive, resetting connection")
+                        break
+
+                elapsed = time.monotonic() - loop_start
+                sleep_time = max(0.1, self.poll_interval - elapsed)
+                await asyncio.sleep(sleep_time)
+
+        except (asyncio.IncompleteReadError, ConnectionError, OSError, ValueError) as err:
+            _LOGGER.info("Inverter dongle disconnected: %s", err)
         finally:
             writer.close()
             try:
@@ -184,11 +241,6 @@ class VevorCoordinator:
                 self.client_task = None
                 self.data = None
                 self._notify()
-
-
-async def async_setup(hass: HomeAssistant, config: dict) -> bool:
-    """Set up the integration."""
-    return True
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
