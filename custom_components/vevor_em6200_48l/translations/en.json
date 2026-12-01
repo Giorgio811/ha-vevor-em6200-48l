@@ -1,0 +1,20 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect your inverter",
+        "description": "The integration listens for the inverter Wi-Fi dongle on the local network. Home Assistant must be able to receive LAN broadcasts and accept TCP connections on port 8899.",
+        "data": {"poll_interval": "Polling interval (seconds)"}
+      }
+    },
+    "abort": {"already_configured": "This inverter integration is already configured."}
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Inverter options",
+        "data": {"poll_interval": "Polling interval (seconds)"}
+      }
+    }
+  }
+}
