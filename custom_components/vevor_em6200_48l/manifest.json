@@ -2,6 +2,7 @@
   "domain": "vevor_em6200_48l",
   "name": "VEVOR EM6200-48L",
   "codeowners": ["@Giorgio811"],
+  "categories": ["energy.solar_batteries"],
   "config_flow": true,
   "documentation": "https://github.com/Giorgio811/ha-vevor-em6200-48l",
   "issue_tracker": "https://github.com/Giorgio811/ha-vevor-em6200-48l/issues",
